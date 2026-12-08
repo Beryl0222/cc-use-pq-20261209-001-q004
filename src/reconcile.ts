@@ -1,4 +1,4 @@
-import { type Ledger, type Ticket } from "./ledger.js";
+import { type Ledger, type Reference, type Ticket } from "./ledger.js";
 import { identifier, language, whole } from "./exchange.js";
 import { requireInput } from "./markup.js";
 
@@ -53,7 +53,28 @@ interface Finding {
   onShelf:number;
   shelves:string[];
   outcome:Outcome;
-  proof:Ticket["proof"] | null;
+  proof:Reference | null;
+}
+
+interface SitePosition {
+  committed:number;
+  pending:number;
+  proof:Reference;
+}
+
+/** 回执在某盘点站点上的正式点收位置：原站取原回执，新站取转接段。 */
+function positionAt(t:Ticket,site:string):SitePosition | null {
+  if (t.site===site) {
+    return {committed:t.received,
+      pending:t.total-t.cancelled-t.received-t.redirected,proof:t.proof};
+  }
+  const legs=t.legs.filter(leg=>leg.site===site);
+  if (legs.length===0) return null;
+  return {
+    committed:legs.reduce((sum,leg)=>sum+leg.received,0),
+    pending:legs.reduce((sum,leg)=>sum+leg.total-leg.cancelled-leg.received,0),
+    proof:legs[0].proof,
+  };
 }
 
 function variance(t:Ticket | undefined,site:string,rows:Count[]):Finding {
@@ -62,12 +83,17 @@ function variance(t:Ticket | undefined,site:string,rows:Count[]):Finding {
   const shelves=rows.map(item=>item.shelf).sort();
   if (!t) return {source:defaults.source,ticket:defaults.ticket,language:defaults.language,
     committed:0,onShelf,shelves,outcome:"unknown",proof:null};
+  const position=positionAt(t,site);
+  if (!position) {
+    // 回执归属其他站点（可能是尚未转接的旧站回执），盘点不能改动其原归属。
+    return {source:t.source,ticket:t.ticket,language:t.language,
+      committed:t.received,onShelf,shelves,outcome:"outside_site",proof:null};
+  }
   const base={source:t.source,ticket:t.ticket,language:t.language,
-    committed:t.received,onShelf,shelves,proof:t.site===site?t.proof:null};
-  if (t.site!==site) return {...base, outcome:"outside_site"};
+    committed:position.committed,onShelf,shelves,proof:position.proof};
   if (rows.some(item=>item.language!==t.language)) return {...base,outcome:"language_mismatch"};
-  if (rows.length===0 && t.received===0 && t.total>t.cancelled) return {...base,outcome:"awaiting"};
-  const difference=onShelf-t.received;
+  if (rows.length===0 && position.committed===0 && position.pending>0) return {...base,outcome:"awaiting"};
+  const difference=onShelf-position.committed;
   return {...base,outcome:difference===0?"matched":difference>0?"over":"short"};
 }
 
@@ -82,7 +108,8 @@ export function reconcile(ledger:Ledger,tally:Tally) {
     counts.set(id,group);
   }
   for(const [id,row] of selected) {
-    if(row.site===tally.site && !counts.has(id)) counts.set(id,[]);
+    const belongs=row.site===tally.site || row.legs.some(leg=>leg.site===tally.site);
+    if(belongs && !counts.has(id)) counts.set(id,[]);
   }
   const rows=[...counts.keys()].sort().map(id=>variance(selected.get(id),tally.site,counts.get(id)!));
   const totals:Record<Outcome,number>={matched:0,outside_site:0,unknown:0,language_mismatch:0,short:0,over:0,awaiting:0};

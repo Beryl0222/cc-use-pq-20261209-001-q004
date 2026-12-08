@@ -11,14 +11,16 @@ interface ShippingLine {
   returned:number;
   tickets:number;
   open:number;
+  legs:number;
+  basis?:string;
 }
 
 function initial(source:string,site:string,language:string):ShippingLine {
-  return {source,site,language,dispatched:0,inTransit:0,received:0,returned:0,tickets:0,open:0};
+  return {source,site,language,dispatched:0,inTransit:0,received:0,returned:0,tickets:0,open:0,legs:0};
 }
 
 function count(ticket:Ticket,group:ShippingLine) {
-  const outstanding=ticket.total-ticket.cancelled-ticket.received;
+  const outstanding=ticket.total-ticket.cancelled-ticket.received-ticket.redirected;
   requireInput(outstanding>=0,"ledger_reconcile",ticket.proof.bytes.from,"回执剩余数量不能为负数");
   group.dispatched+=ticket.total;
   group.returned+=ticket.cancelled;
@@ -28,21 +30,40 @@ function count(ticket:Ticket,group:ShippingLine) {
   if(outstanding>0) group.open++;
 }
 
+function countLeg(ticket:Ticket,leg:Ticket["legs"][number],group:ShippingLine) {
+  const outstanding=leg.total-leg.cancelled-leg.received;
+  requireInput(outstanding>=0,"ledger_reconcile",leg.proof.bytes.from,"转接段剩余数量不能为负数");
+  group.dispatched+=leg.total;
+  group.returned+=leg.cancelled;
+  group.received+=leg.received;
+  group.inTransit+=outstanding;
+  group.tickets++;
+  group.legs++;
+  group.basis=leg.declaration;
+  if(outstanding>0) group.open++;
+}
+
 export function flows(ledger:Ledger,filter:{source?:string;site?:string;language?:string}) {
   if(filter.source) ledger.catalog.source(filter.source,0);
   if(filter.site) requireInput(ledger.catalog.site(filter.site),"site",0,"未登记的书屋");
   const groups=new Map<string,ShippingLine>();
-  for(const row of ledger.tickets()) {
-    if(filter.source && filter.source!==row.source) continue;
-    if(filter.site && filter.site!==row.site) continue;
-    if(filter.language && filter.language!==row.language) continue;
-    const id=[row.source,row.site,row.language].join("/");
+  const groupFor=(source:string,site:string,language:string)=>{
+    const id=[source,site,language].join("/");
     let group=groups.get(id);
     if(!group) {
-      group=initial(row.source,row.site,row.language);
+      group=initial(source,site,language);
       groups.set(id,group);
     }
-    count(row,group);
+    return group;
+  };
+  for(const row of ledger.tickets()) {
+    if(filter.source && filter.source!==row.source) continue;
+    if(filter.language && filter.language!==row.language) continue;
+    if(!filter.site || filter.site===row.site) count(row,groupFor(row.source,row.site,row.language));
+    for(const leg of row.legs) {
+      if(filter.site && filter.site!==leg.site) continue;
+      countLeg(row,leg,groupFor(row.source,leg.site,row.language));
+    }
   }
   const routes=[...groups.keys()].sort().map(id=>groups.get(id)!);
   const summary=routes.reduce((total,row)=>({

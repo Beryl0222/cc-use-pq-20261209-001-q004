@@ -1,6 +1,7 @@
 import { type Ledger, type Stock, type Ticket } from "./ledger.js";
 import { identifier, language, whole } from "./exchange.js";
 import { requireInput } from "./markup.js";
+import { handoverState } from "./transition.js";
 
 export type TicketStatus = "in_transit" | "partial" | "completed" | "withdrawn";
 export interface Demand {
@@ -12,51 +13,95 @@ export interface Demand {
 }
 
 function pending(ticket: Ticket) {
-  return ticket.total-ticket.cancelled-ticket.received;
+  return ticket.total-ticket.cancelled-ticket.received-ticket.redirected;
+}
+
+function legPending(leg: Ticket["legs"][number]) {
+  return leg.total-leg.cancelled-leg.received;
 }
 
 export function ticketStatus(ticket: Ticket): TicketStatus {
-  if (pending(ticket) === 0) return ticket.received > 0 ? "completed" : "withdrawn";
-  return ticket.received ? "partial" : "in_transit";
+  const outstanding = pending(ticket)+ticket.legs.reduce((sum,leg)=>sum+legPending(leg),0);
+  const receivedAll = ticket.received+ticket.legs.reduce((sum,leg)=>sum+leg.received,0);
+  if (outstanding === 0) return receivedAll > 0 ? "completed" : "withdrawn";
+  return receivedAll ? "partial" : "in_transit";
 }
 
 const order=(left:string,right:string)=>left<right?-1:Number(left>right);
 const byTicket=(left:Ticket,right:Ticket)=>order(left.site,right.site) || order(left.source,right.source) || order(left.ticket,right.ticket);
 
+interface WaitingRow {
+  source:string; ticket:string; sku:string; language:string;
+  pending:number; status:TicketStatus; proof:Ticket["proof"];
+  declaration?:string;
+}
+
 export function siteReport(ledger: Ledger, id: string) {
   const site = ledger.catalog.site(id);
   requireInput(site,"site",0,"未登记的书屋");
-  const rows = ledger.tickets().filter(row=>row.site===id).sort(byTicket);
+  const all = ledger.tickets().sort(byTicket);
   const summary = [...site.languages.entries()].sort(([a],[b])=>order(a,b)).map(([locale,limit]) => {
     const reservations = ledger.occupancy(id,locale);
-    const open = rows.filter(row=>row.language===locale);
-    const received = open.reduce((count,item)=>count+item.received,0);
-    const notArrived = open.reduce((count,item)=>count+pending(item),0);
+    let received = 0;
+    let notArrived = 0;
+    for (const row of all) {
+      if (row.language !== locale) continue;
+      if (row.site === id) {
+        received += row.received;
+        notArrived += pending(row);
+      }
+      for (const leg of row.legs) {
+        if (leg.site === id) {
+          received += leg.received;
+          notArrived += legPending(leg);
+        }
+      }
+    }
     if (reservations !== received+notArrived) throw new Error("账目中书屋使用量与回执不一致");
     return {language:locale,limit,reservations,received,pending:notArrived,remaining:limit-reservations};
   });
-  return {site:id,name:site.name,summary,
-    waiting:rows.filter(row=>pending(row)>0).map(row=>({
-      source:row.source,ticket:row.ticket,sku:row.sku,language:row.language,
-      pending:pending(row),status:ticketStatus(row),proof:row.proof,
-    }))};
+  const waiting: WaitingRow[] = [];
+  for (const row of all) {
+    if (row.site === id) {
+      const amount = pending(row);
+      if (amount > 0) waiting.push({
+        source:row.source,ticket:row.ticket,sku:row.sku,language:row.language,
+        pending:amount,status:ticketStatus(row),proof:row.proof,
+      });
+    }
+    for (const leg of row.legs) {
+      if (leg.site !== id) continue;
+      const amount = legPending(leg);
+      if (amount > 0) waiting.push({
+        source:row.source,ticket:row.ticket,sku:row.sku,language:row.language,
+        pending:amount,status:leg.received>0?"partial":"in_transit",proof:leg.proof,
+        declaration:leg.declaration,
+      });
+    }
+  }
+  return {site:id,name:site.name,summary,waiting};
 }
 
-export function ticketReport(ledger: Ledger, options: {after?:string;limit:number;site?:string;status?:TicketStatus}) {
+export function ticketReport(ledger: Ledger, options: {after?:string;limit:number;site?:string;status?:TicketStatus | "transferred"}) {
   const limit=whole(options.limit,1,200,"page_size",0);
   if (options.site) requireInput(ledger.catalog.site(options.site),"site",0,"未登记的书屋");
-  const rows=ledger.tickets().filter(row=>(options.site === undefined || options.site===row.site) &&
-    (options.status===undefined || options.status === ticketStatus(row))).sort(byTicket);
+  const matchesStatus=(row:Ticket)=>{
+    if(options.status===undefined) return true;
+    if(options.status==="transferred") return handoverState(row)==="transferred";
+    return options.status===ticketStatus(row);
+  };
+  const rows=ledger.tickets().filter(row=>(options.site === undefined || options.site===row.site) && matchesStatus(row)).sort(byTicket);
   const key=(row:Ticket)=>[row.site,row.source,row.ticket].join("/");
   const last=options.after===undefined ? -1 : rows.findIndex(row=>key(row)===options.after);
   requireInput(options.after===undefined || last>=0,"after",0,"翻页位置不属于当前结果");
   const page=rows.slice(last+1,last+1+limit);
   const next=last+1+page.length<rows.length ? key(page[page.length-1]) : null;
-  return {entries:page.map(row=>({...row,pending:pending(row),status:ticketStatus(row)})),next};
+  return {entries:page.map(row=>({...row,pending:pending(row)+row.legs.reduce((sum,leg)=>sum+legPending(leg),0),
+    status:ticketStatus(row),state:handoverState(row)})),next};
 }
 
-export function statusOption(value?: string): TicketStatus | undefined {
-  const values: TicketStatus[] = ["in_transit","partial","completed","withdrawn"];
+export function statusOption(value?: string): TicketStatus | "transferred" | undefined {
+  const values: Array<TicketStatus | "transferred"> = ["in_transit","partial","completed","withdrawn","transferred"];
   const selected=values.find(status=>status===value);
   requireInput(value===undefined || selected,"status",0,"所选回执状态无效");
   return selected;
@@ -86,6 +131,8 @@ function compareBooks(rank:Map<string,number>,a:Stock,b:Stock): number {
   return (rank.get(a.sku) ?? rank.size) - (rank.get(b.sku) ?? rank.size) ||
     order(a.sku,b.sku) || b.edition-a.edition || order(a.source,b.source);
 }
+
+export { handoverReport, declarationViews } from "./transition.js";
 
 export function plan(ledger:Ledger, demands:Demand[]) {
   const available = new Map(ledger.books().map(row=>[row,row.total-row.dispatched]));

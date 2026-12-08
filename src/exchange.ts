@@ -19,18 +19,42 @@ export interface Book {
 }
 
 export interface Allocation {
-  kind: "send" | "return" | "receive";
+  kind: "send" | "return" | "receive" | "redirect";
   sku: string;
   language: string;
   site: string;
   ticket: string;
   copies: number;
+  /** 转接所依据的合并声明编号（缺省时由账目按适用声明唯一匹配） */
+  basis?: string;
+  bytes: Bytes;
+}
+
+export interface GrantAllowance {
+  language: string;
+  limit: number;
+}
+
+/**
+ * 合并转接审批的一个分段。同一份声明（id）由 part/total 个分段组成，
+ * 各分段携带最早可转接日期、旧站→新站以及允许承接的语种容量。
+ */
+export interface GrantRecord {
+  kind: "grant";
+  id: string;
+  part: number;
+  total: number;
+  oldSite: string;
+  newSite: string;
+  earliest: string;
+  allowances: GrantAllowance[];
   bytes: Bytes;
 }
 
 export interface Transfer {
   batch: Batch;
   entries: (Book | Allocation)[];
+  grants: GrantRecord[];
   bytes: Bytes;
   cancelled: boolean;
 }
@@ -81,16 +105,112 @@ function batchFrom(token: Token): Batch {
 }
 
 function allocation(token: Token, kind: Allocation["kind"]): Allocation {
-  const row = shape(token,["sku","language","site","ticket","copies"]);
   const at = token.bytes.from;
-  return {kind, sku:identifier(row.sku,"sku",at),language:language(row.language,at),
-    site:identifier(row.site,"site",at),ticket:identifier(row.ticket,"ticket",at),
+  const required = ["sku","language","site","ticket","copies"];
+  let siteValue: string;
+  if (kind === "redirect") {
+    const siteAliases = ["site","to","destination","target"];
+    const allowed = new Set(["sku","language","ticket","copies",...siteAliases,
+      "grant","declaration","basis","authorization"]);
+    for (const key of Object.keys(token.fields)) {
+      requireInput(allowed.has(key),"fields",at,"转接记录的字段与交换约定不符");
+    }
+    for (const key of ["sku","language","ticket","copies"]) {
+      requireInput(Object.hasOwn(token.fields,key),"fields",at,"转接记录缺少字段 "+key);
+    }
+    const siteKey = siteAliases.find(name=>Object.hasOwn(token.fields,name));
+    requireInput(siteKey,"fields",at,"转接记录缺少目的站点");
+    siteValue = token.fields[siteKey];
+  } else {
+    shape(token,required);
+    siteValue = token.fields.site;
+  }
+  const row = token.fields;
+  const result: Allocation = {kind, sku:identifier(row.sku,"sku",at),language:language(row.language,at),
+    site:identifier(siteValue,"site",at),ticket:identifier(row.ticket,"ticket",at),
     copies:quantity(row.copies,1,3000,"copies",at),bytes:token.bytes};
+  if (kind === "redirect") {
+    const basis = token.fields.grant ?? token.fields.declaration ?? token.fields.basis ?? token.fields.authorization;
+    if (basis !== undefined) result.basis = identifier(basis,"grant",at);
+  }
+  return result;
+}
+
+/** 审批分段标签的规范名与可接受的别名。 */
+export const GRANT_TAGS = new Set(["grant","declaration","transition","approval","authorization","authorisation","merge"]);
+export const REDIRECT_TAGS = new Set(["redirect","transfer","handover","reroute"]);
+
+const GRANT_KEYS = new Set([
+  "id","declaration","grant","code",
+  "part","segment","index","seq",
+  "total","parts","count","segments",
+  "old","from","old-site","oldsite","origin","source-site",
+  "new","to","new-site","newsite","destination","target","new-site-id",
+  "earliest","effective","effective-date","from-date","start","start-date","date",
+  "language","lang","locale",
+  "limit","capacity","quota","maximum","max","copies","allowance",
+  "languages","allowances","langs",
+]);
+
+function pick(row: Record<string,string>, ...names: string[]): string | undefined {
+  for (const name of names) if (Object.hasOwn(row,name)) return row[name];
+  return undefined;
+}
+
+function allowanceList(text: string, at: number): GrantAllowance[] {
+  const parts = text.split(",").map(item=>item.trim()).filter(Boolean);
+  requireInput(parts.length>0 && parts.length<=32,"grant_languages",at,"声明的语种清单为空或过长");
+  const seen = new Set<string>();
+  const rows = parts.map(part=>{
+    const match = /^([a-z]{2,3}(?:-[A-Z]{2})?)\s*[:=]\s*([0-9]{1,7})$/.exec(part);
+    requireInput(match,"grant_languages",at,"语种容量需写成 语种:份数");
+    const locale = language(match[1],at);
+    requireInput(!seen.has(locale),"grant_languages",at,"声明中同一语种重复");
+    seen.add(locale);
+    return {language:locale,limit:whole(Number(match[2]),0,100000,"limit",at)};
+  });
+  return rows;
+}
+
+function grantFrom(token: Token): GrantRecord {
+  const at = token.bytes.from;
+  for (const key of Object.keys(token.fields)) {
+    requireInput(GRANT_KEYS.has(key),"fields",at,"转接声明标签的字段与交换约定不符");
+  }
+  const row = token.fields;
+  const idText = pick(row,"id","declaration","grant","code");
+  const partText = pick(row,"part","segment","index","seq");
+  const totalText = pick(row,"total","parts","count","segments");
+  const oldText = pick(row,"old","from","old-site","oldsite","origin","source-site");
+  const newText = pick(row,"new","to","new-site","newsite","destination","target");
+  const earliestText = pick(row,"earliest","effective","effective-date","from-date","start","start-date","date");
+  requireInput(idText!==undefined && partText!==undefined && totalText!==undefined &&
+    oldText!==undefined && newText!==undefined && earliestText!==undefined,
+    "grant_fields",at,"转接声明缺少编号、分段、站点或最早日期");
+  const part = quantity(partText,1,64,"part",at);
+  const total = quantity(totalText,1,64,"total",at);
+  requireInput(part<=total,"part_order",at,"分段序号超出声明总分段数");
+  const oldSite = identifier(oldText,"old",at);
+  const newSite = identifier(newText,"new",at);
+  requireInput(oldSite!==newSite,"grant_sites",at,"转接的旧站与新站不能相同");
+  const earliest = date(earliestText,at);
+  const listText = pick(row,"languages","allowances","langs");
+  let allowances: GrantAllowance[];
+  if (listText !== undefined) {
+    allowances = allowanceList(listText,at);
+  } else {
+    const localeText = pick(row,"language","lang","locale");
+    const limitText = pick(row,"limit","capacity","quota","maximum","max","copies","allowance");
+    requireInput(localeText!==undefined && limitText!==undefined,"grant_language",at,"声明未给出允许承接的语种与容量");
+    allowances = [{language:language(localeText,at),limit:quantity(limitText,0,100000,"limit",at)}];
+  }
+  return {kind:"grant",id:identifier(idText,"grant",at),part,total,oldSite,newSite,earliest,allowances,bytes:token.bytes};
 }
 
 interface Opening {
   batch: Batch;
   entries: Transfer["entries"];
+  grants: GrantRecord[];
   from: number;
   cancelled: boolean;
 }
@@ -126,6 +246,13 @@ export class Exchange {
     batch.entries.push(item);
   }
 
+  private recordGrant(item: GrantRecord) {
+    const batch = this.open;
+    requireInput(batch && !batch.cancelled,"closed",item.bytes.from,"批次已经撤回");
+    requireInput(batch.grants.length < 256,"grant_limit",item.bytes.from,"单批转接声明分段超过上限");
+    batch.grants.push(item);
+  }
+
   private title(token: Token): void {
     const item = this.book!;
     const at = token.bytes.from;
@@ -154,13 +281,14 @@ export class Exchange {
     }
     if (token.kind === "open" && token.name === "batch") {
       requireInput(!this.open,"overlap",at,"当前批次尚未收尾");
-      this.open = {batch:batchFrom(token),entries:[],from:at,cancelled:false};
+      this.open = {batch:batchFrom(token),entries:[],grants:[],from:at,cancelled:false};
       return;
     }
     const current = this.open;
     requireInput(current,"batch",at,"书目记录应在批次内");
     if (token.kind === "close" && token.name === "batch") {
-      this.accept({batch:current.batch,entries:current.entries,cancelled:current.cancelled,
+      this.accept({batch:current.batch,entries:current.entries,grants:current.grants,
+        cancelled:current.cancelled,
         bytes:{from:current.from,to:token.bytes.to}});
       this.open = null;
       return;
@@ -171,13 +299,21 @@ export class Exchange {
       current.cancelled = true;
       return;
     }
+    if (token.kind === "empty" && GRANT_TAGS.has(token.name)) {
+      this.recordGrant(grantFrom(token));
+      return;
+    }
     if (token.kind === "open" && token.name === "book") {
       this.beginBook(token);
       return;
     }
+    if (token.kind === "empty" && REDIRECT_TAGS.has(token.name)) {
+      this.record(allocation(token,"redirect"));
+      return;
+    }
     requireInput(token.kind === "empty" && (token.name === "send" || token.name === "return" || token.name === "receive"),
       "record",at,"交换材料内出现未知的书目记录");
-    this.record(allocation(token,token.name));
+    this.record(allocation(token,token.name as Allocation["kind"]));
   }
 
   finish(at: number): void {

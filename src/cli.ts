@@ -1,4 +1,5 @@
 import { Catalog } from "./catalog.js";
+import { ticketReferences } from "./ledger.js";
 import { plan, readDemands, siteReport, statusOption, ticketReport } from "./dispatch.js";
 import { certify, currentEvidence, proofList, receiptEvidence, selectionFor, verify } from "./evidence.js";
 import { identifier, language, whole } from "./exchange.js";
@@ -11,6 +12,8 @@ import { inspect, inventory,receipts,trace } from "./reports.js";
 import { exportMaterials } from "./writer.js";
 
 import { availability,flows,reportWindow } from "./flows.js";
+
+import { handoverReport, declarationViews } from "./transition.js";
 
 const commands={
   flows:["source","site","language"],
@@ -30,6 +33,16 @@ const commands={
   ticket:["source","id"],
   certify:["selection","save"],
   verify:["certificate"],
+  handover:["old","new","date"],
+  transition:["old","new","date"],
+  merge:["old","new","date"],
+  transfer:["old","new","date"],
+  declarations:["id"],
+  grants:["id"],
+  approvals:["id"],
+  authorizations:["id"],
+  declaration:["id"],
+  grant:["id"],
 } as const;
 
 type Command=keyof typeof commands;
@@ -131,7 +144,25 @@ async function execute(command:Command,options:Options) {
     }
     case "ticket": {
       const entry=receiptEvidence(ledger,options.id("source"),options.id("id"));
-      return {entry,evidence:await proofList(file,result,[entry.proof,...entry.actions])};
+      return {entry,evidence:await proofList(file,result,ticketReferences(entry))};
+    }
+    case "handover":
+    case "transition":
+    case "merge":
+    case "transfer":
+      return handoverReport(ledger,{oldSite:options.optional("old"),newSite:options.optional("new"),
+        date:options.optional("date")});
+    case "declarations":
+    case "grants":
+    case "approvals":
+    case "authorizations":
+      return {declarations:declarationViews(ledger,options.optional("id"))};
+    case "grant":
+    case "declaration": {
+      const id=options.id("id");
+      const entry=ledger.declaration(id);
+      requireInput(entry,"grant",0,"找不到该转接声明");
+      return {entry,evidence:await proofList(file,result,entry.references)};
     }
     case "certify": {
       const selection=selectionFor(await readSmall(options.get("selection"),128*1024));

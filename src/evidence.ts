@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
 import { constants } from "node:fs";
 import { identifier,language,whole } from "./exchange.js";
-import { type Ledger, type Reference } from "./ledger.js";
+import { type Ledger, type Reference, ticketReferences } from "./ledger.js";
 import { requireInput } from "./markup.js";
 import { readAt, type ReadReport } from "./recovery.js";
 
@@ -82,8 +82,11 @@ export async function certify(path:string,report:ReadReport,selection:Selection)
     const chosen=receiptEvidence(report.ledger,x.source,x.ticket);
     requireInput(chosen.sku===item.sku && chosen.language===item.language && chosen.source===item.source,
       "certificate_ticket",chosen.proof.bytes.from,"回执不属于所选来源的书目");
-    tickets.push({site:chosen.site,ticket:chosen.ticket,received:chosen.received,total:chosen.total,cancelled:chosen.cancelled});
-    references.push(chosen.proof,...chosen.actions);
+    tickets.push({site:chosen.site,ticket:chosen.ticket,received:chosen.received,total:chosen.total,
+      cancelled:chosen.cancelled,redirected:chosen.redirected,
+      routes:chosen.legs.map(leg=>({site:leg.site,declaration:leg.declaration,total:leg.total,
+        received:leg.received,cancelled:leg.cancelled}))});
+    references.push(...ticketReferences(chosen));
   }
   const material=await proofList(path,report,references);
   const result={

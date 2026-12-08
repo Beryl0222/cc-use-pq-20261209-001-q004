@@ -1,4 +1,4 @@
-import { type Ledger, type Stock, type Ticket } from "./ledger.js";
+import { type Ledger, type Stock, type Ticket, ticketReferences } from "./ledger.js";
 import { type Bytes, requireInput } from "./markup.js";
 import { whole } from "./exchange.js";
 import { ticketStatus } from "./dispatch.js";
@@ -11,12 +11,18 @@ function intersect(a: Bytes,b: Bytes): boolean {
 export function trace(ledger: Ledger,span: Bytes) {
   const batches=ledger.history().filter(row=>intersect(row.bytes,span));
   const books=ledger.books().filter(row=>intersect(row.proof.bytes,span));
+  const declarations=[];
+  for(const declaration of ledger.declarations()) {
+    const operations=declaration.references.filter(row=>intersect(row.bytes,span));
+    if(operations.length) declarations.push({id:declaration.id,oldSite:declaration.oldSite,newSite:declaration.newSite,
+      earliest:declaration.earliest,complete:declaration.complete,operations});
+  }
   const tickets=[];
   for(const ticket of ledger.tickets()) {
-    const operations=[ticket.proof,...ticket.actions].filter(row=>intersect(row.bytes,span));
+    const operations=ticketReferences(ticket).filter(row=>intersect(row.bytes,span));
     if(operations.length) tickets.push({source:ticket.source,ticket:ticket.ticket,operations});
   }
-  return {span,batches,books,tickets};
+  return {span,batches,books,declarations,tickets};
 }
 
 function inventoryRow(row:Stock) {
@@ -68,6 +74,10 @@ function applyTicket(row:Ticket,data:Counters) {
   data.dispatched+=row.total;
   data.received+=row.received;
   data.withdrawn+=row.cancelled;
+  for(const leg of row.legs) {
+    data.received+=leg.received;
+    data.withdrawn+=leg.cancelled;
+  }
 }
 
 export function sources(ledger:Ledger) {
